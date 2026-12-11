@@ -237,14 +237,14 @@ def parse_values(value):
 def citation_gold(value):
     result = set()
     for item in parse_values(value):
-        match = re.match(r"(.+?)\\s*\\|\\s*(?:page\\s*)?(\\d+)$", item, flags=re.I)
+        match = re.match(r"(.+?)\s*\|\s*(?:page\s*)?(\d+)$", item, flags=re.I)
         if match:
             result.add((Path(match.group(1)).name.casefold(), int(match.group(2))))
     return result
 
 
 def citation_predictions(answer):
-    pattern = r"\\[([^\\[\\],]+),\\s*p(?:age)?\\.?\\s*(\\d+)\\]"
+    pattern = r"\[([^\[\],]+),\s*p(?:age)?\.?\s*(\d+)\]"
     return {
         (Path(source.strip()).name.casefold(), int(page))
         for source, page in re.findall(pattern, answer, flags=re.I)
