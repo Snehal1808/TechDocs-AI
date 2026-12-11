@@ -6,3 +6,4 @@ rank-bm25>=0.2.2
 groq>=0.11
 numpy>=1.26
 pandas>=2.0
+supabase>=2.0,<3
