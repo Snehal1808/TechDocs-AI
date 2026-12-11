@@ -20,6 +20,7 @@ STORE = ROOT / "runtime_index"
 STORE.mkdir(exist_ok=True)
 CHUNKS_FILE = STORE / "chunks.json"
 INDEX_FILE = STORE / "vectors.faiss"
+MODEL_META_FILE = STORE / "embedding_model.json"
 BASE_MODEL = "sentence-transformers/all-MiniLM-L6-v2"
 RERANKER_MODEL = "cross-encoder/ms-marco-MiniLM-L-6-v2"
 DEFAULT_GROQ_MODEL = "llama-3.3-70b-versatile"
@@ -57,12 +58,14 @@ def load_embedder(model_choice="auto"):
         if local_ready:
             return SentenceTransformer(str(MODEL_DIR), device="cpu")
         if hub_model:
-            return SentenceTransformer(hub_model, device="cpu")
+            token = get_secret("HF_TOKEN") or None
+            return SentenceTransformer(hub_model, device="cpu", token=token)
         raise RuntimeError("Fine-tuned model missing. Upload it to Hugging Face and set HF_MODEL_ID.")
     if local_ready:
         return SentenceTransformer(str(MODEL_DIR), device="cpu")
     if hub_model:
-        return SentenceTransformer(hub_model, device="cpu")
+        token = get_secret("HF_TOKEN") or None
+        return SentenceTransformer(hub_model, device="cpu", token=token)
     return SentenceTransformer(BASE_MODEL, device="cpu")
 
 
@@ -123,6 +126,7 @@ def build_index(chunks, model_choice="auto"):
     index.add(vectors)
     faiss.write_index(index, str(INDEX_FILE))
     CHUNKS_FILE.write_text(json.dumps(chunks, ensure_ascii=False), encoding="utf-8")
+    MODEL_META_FILE.write_text(json.dumps({"model_choice": model_choice}), encoding="utf-8")
 
 
 def read_chunks():
@@ -193,6 +197,7 @@ def persist_index_to_cloud():
         for local, remote, mime in [
             (INDEX_FILE, "active/vectors.faiss", "application/octet-stream"),
             (CHUNKS_FILE, "active/chunks.json", "application/json"),
+            (MODEL_META_FILE, "active/embedding_model.json", "application/json"),
         ]:
             client.storage.from_(bucket).upload(
                 remote, local.read_bytes(),
@@ -214,6 +219,10 @@ def restore_index_from_cloud():
     try:
         INDEX_FILE.write_bytes(client.storage.from_(bucket).download("active/vectors.faiss"))
         CHUNKS_FILE.write_bytes(client.storage.from_(bucket).download("active/chunks.json"))
+        try:
+            MODEL_META_FILE.write_bytes(client.storage.from_(bucket).download("active/embedding_model.json"))
+        except Exception:
+            MODEL_META_FILE.write_text(json.dumps({"model_choice": "auto"}), encoding="utf-8")
         return True
     except Exception:
         return False
@@ -336,10 +345,19 @@ st.markdown("""
 
 restored_from_cloud = restore_index_from_cloud()
 chunks = read_chunks()
+try:
+    active_model_choice = json.loads(MODEL_META_FILE.read_text(encoding="utf-8")).get("model_choice", "auto")
+except Exception:
+    active_model_choice = "auto"
+if chunks and active_model_choice != model_choice:
+    st.warning(
+        f"The existing index was built with '{active_model_choice}'. "
+        f"Your sidebar selection is '{model_choice}'. Rebuild the knowledge base to switch models."
+    )
 a, b, c = st.columns(3)
 a.metric("Indexed passages", f"{len(chunks):,}")
 b.metric("Indexed documents", len({x["source"] for x in chunks}))
-c.metric("Embedding model", "Fine-tuned MiniLM" if model_choice == "fine-tuned" or (model_choice == "auto" and (get_secret("HF_MODEL_ID") or (MODEL_DIR / "model.safetensors").exists())) else "MiniLM baseline")
+c.metric("Indexed embedding model", active_model_choice)
 if restored_from_cloud:
     st.info("Restored the indexed knowledge base from Supabase Storage.")
 
@@ -411,7 +429,7 @@ with ask_tab:
     if st.button("Retrieve evidence and generate answer", type="primary", disabled=(not question.strip() or not chunks)):
         try:
             with st.spinner("Searching technical passages..."):
-                evidence = retrieve(question.strip(), chunks, top_k, use_reranker, model_choice)
+                evidence = retrieve(question.strip(), chunks, top_k, use_reranker, active_model_choice)
             st.session_state["last_evidence"] = evidence
             st.session_state.pop("last_answer", None)
             if evidence and groq_key:
@@ -513,7 +531,7 @@ with eval_tab:
             for i, row in enumerate(labels.itertuples(index=False), 1):
                 question = str(row.query)
                 expected = citation_gold(row.expected_citations)
-                evidence = retrieve(question, chunks, int(k), use_reranker, model_choice)
+                evidence = retrieve(question, chunks, int(k), use_reranker, active_model_choice)
                 answer = answer_question(question, evidence, groq_key, groq_model) if evidence else ""
                 actual = citation_predictions(answer)
                 correct = actual & expected
