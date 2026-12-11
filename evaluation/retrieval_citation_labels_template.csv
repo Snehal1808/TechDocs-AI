@@ -1,0 +1,2 @@
+query,relevant_chunk_ids,expected_citations
+"What inspection interval does the manual specify?","chunk_id_001;chunk_id_004","maintenance_manual.pdf|page 12"
