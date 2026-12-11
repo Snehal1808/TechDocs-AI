@@ -46,12 +46,23 @@ def get_secret(name, default=""):
 
 
 @st.cache_resource(show_spinner="Loading embedding model...")
-def load_embedder():
-    # Use the fine-tuned model only when the complete SentenceTransformer
-    # artifact is present; otherwise safely fall back to the pretrained model.
-    required = ["modules.json", "model.safetensors", "config.json", "tokenizer.json"]
-    if all((MODEL_DIR / name).exists() for name in required):
+def load_embedder(model_choice="auto"):
+    local_ready = all((MODEL_DIR / name).exists() for name in ["modules.json", "config.json", "tokenizer.json"]) and (
+        (MODEL_DIR / "model.safetensors").exists() or (MODEL_DIR / "pytorch_model.bin").exists()
+    )
+    hub_model = get_secret("HF_MODEL_ID")
+    if model_choice == "baseline":
+        return SentenceTransformer(BASE_MODEL, device="cpu")
+    if model_choice == "fine-tuned":
+        if local_ready:
+            return SentenceTransformer(str(MODEL_DIR), device="cpu")
+        if hub_model:
+            return SentenceTransformer(hub_model, device="cpu")
+        raise RuntimeError("Fine-tuned model missing. Upload it to Hugging Face and set HF_MODEL_ID.")
+    if local_ready:
         return SentenceTransformer(str(MODEL_DIR), device="cpu")
+    if hub_model:
+        return SentenceTransformer(hub_model, device="cpu")
     return SentenceTransformer(BASE_MODEL, device="cpu")
 
 
@@ -99,10 +110,10 @@ def words(text):
     return re.findall(r"(?u)\b\w+\b", text.lower())
 
 
-def build_index(chunks):
+def build_index(chunks, model_choice="auto"):
     if not chunks:
         raise ValueError("No usable PDF text was extracted.")
-    vectors = load_embedder().encode(
+    vectors = load_embedder(model_choice).encode(
         [c["text"] for c in chunks],
         convert_to_numpy=True,
         normalize_embeddings=True,
@@ -159,6 +170,110 @@ def retrieve(question, chunks, top_k, rerank=True):
     return candidates[:top_k]
 
 
+
+
+def get_supabase():
+    url, key = get_secret("SUPABASE_URL"), get_secret("SUPABASE_KEY")
+    if not url or not key:
+        return None
+    try:
+        from supabase import create_client
+        return create_client(url, key), get_secret("SUPABASE_BUCKET", "techdocs-ai")
+    except Exception as exc:
+        st.warning(f"Supabase storage unavailable: {exc}")
+        return None
+
+
+def persist_index_to_cloud():
+    cloud = get_supabase()
+    if cloud is None:
+        return False
+    client, bucket = cloud
+    try:
+        for local, remote, mime in [
+            (INDEX_FILE, "active/vectors.faiss", "application/octet-stream"),
+            (CHUNKS_FILE, "active/chunks.json", "application/json"),
+        ]:
+            client.storage.from_(bucket).upload(
+                remote, local.read_bytes(),
+                file_options={"upsert": "true", "content-type": mime},
+            )
+        return True
+    except Exception as exc:
+        st.warning(f"Could not save index to Supabase: {exc}")
+        return False
+
+
+def restore_index_from_cloud():
+    if INDEX_FILE.exists() and CHUNKS_FILE.exists():
+        return False
+    cloud = get_supabase()
+    if cloud is None:
+        return False
+    client, bucket = cloud
+    try:
+        INDEX_FILE.write_bytes(client.storage.from_(bucket).download("active/vectors.faiss"))
+        CHUNKS_FILE.write_bytes(client.storage.from_(bucket).download("active/chunks.json"))
+        return True
+    except Exception:
+        return False
+
+
+def parse_values(value):
+    if pd.isna(value) or not str(value).strip():
+        return set()
+    return {x.strip() for x in str(value).split(";") if x.strip()}
+
+
+def citation_gold(value):
+    result = set()
+    for item in parse_values(value):
+        match = re.match(r"(.+?)\\s*\\|\\s*(?:page\\s*)?(\\d+)$", item, flags=re.I)
+        if match:
+            result.add((Path(match.group(1)).name.casefold(), int(match.group(2))))
+    return result
+
+
+def citation_predictions(answer):
+    pattern = r"\\[([^\\[\\],]+),\\s*p(?:age)?\\.?\\s*(\\d+)\\]"
+    return {
+        (Path(source.strip()).name.casefold(), int(page))
+        for source, page in re.findall(pattern, answer, flags=re.I)
+    }
+
+
+def parse_relevant(value):
+    return parse_values(value)
+
+
+def retrieve_with_model(question, chunks, top_k, model):
+    vectors = model.encode([x["text"] for x in chunks], convert_to_numpy=True,
+                           normalize_embeddings=True, show_progress_bar=False).astype("float32")
+    index = faiss.IndexFlatIP(vectors.shape[1])
+    index.add(vectors)
+    q = model.encode([question], convert_to_numpy=True, normalize_embeddings=True).astype("float32")
+    n = min(max(top_k * 4, top_k), len(chunks))
+    _, ids = index.search(q, n)
+    dense = {int(idx): rank for rank, idx in enumerate(ids[0], 1) if idx >= 0}
+    bm25 = BM25Okapi([words(x["text"]) for x in chunks])
+    scores = bm25.get_scores(words(question))
+    lexical_ids = np.argsort(scores)[::-1][:n]
+    lexical = {int(idx): rank for rank, idx in enumerate(lexical_ids, 1)}
+    fused = []
+    for idx in set(dense) | set(lexical):
+        fused.append((idx, 1/(60+dense.get(idx, 10**6)) + 1/(60+lexical.get(idx, 10**6))))
+    fused.sort(key=lambda x: x[1], reverse=True)
+    return [chunks[idx] for idx, _ in fused[:top_k]]
+
+
+def retrieval_scores(found, relevant):
+    if not relevant:
+        return 0.0, 0.0
+    recall = len(set(found) & relevant) / len(relevant)
+    rank = next((i for i, x in enumerate(found, 1) if x in relevant), None)
+    return recall, 1/rank if rank else 0.0
+
+
 def answer_question(question, evidence, api_key, model_name):
     if not api_key:
         raise ValueError("Set GROQ_API_KEY in Streamlit Secrets or the sidebar.")
@@ -208,7 +323,9 @@ with st.sidebar:
     overlap = st.slider("Chunk overlap", 50, 400, 180, 10)
     top_k = st.slider("Evidence passages", 2, 10, 5)
     use_reranker = st.toggle("Cross-encoder reranking", value=True)
-    st.caption("Community Cloud local storage is temporary. Re-index PDFs after a runtime restart.")
+    model_choice = st.selectbox("Embedding model", ["auto", "fine-tuned", "baseline"])
+    st.caption("Set HF_MODEL_ID to load your fine-tuned model from Hugging Face.")
+    st.caption("Set Supabase secrets to persist indexed documents across Cloud restarts.")
 
 st.markdown("""
 <div class="hero">
@@ -217,11 +334,14 @@ st.markdown("""
 </div>
 """, unsafe_allow_html=True)
 
+restored_from_cloud = restore_index_from_cloud()
 chunks = read_chunks()
 a, b, c = st.columns(3)
 a.metric("Indexed passages", f"{len(chunks):,}")
 b.metric("Indexed documents", len({x["source"] for x in chunks}))
-c.metric("Embedding model", "Fine-tuned MiniLM" if (MODEL_DIR / "model.safetensors").exists() else "MiniLM baseline")
+c.metric("Embedding model", "Fine-tuned MiniLM" if model_choice == "fine-tuned" or (model_choice == "auto" and (get_secret("HF_MODEL_ID") or (MODEL_DIR / "model.safetensors").exists())) else "MiniLM baseline")
+if restored_from_cloud:
+    st.info("Restored the indexed knowledge base from Supabase Storage.")
 
 upload_tab, ask_tab, library_tab, eval_tab = st.tabs(
     ["① Upload & Index", "② Ask Documents", "③ Knowledge Base", "④ Evaluate"]
@@ -255,9 +375,14 @@ with upload_tab:
         if all_chunks:
             try:
                 with st.spinner("Embedding passages and building FAISS index..."):
-                    build_index(all_chunks)
+                    build_index(all_chunks, model_choice)
+                cloud_saved = persist_index_to_cloud()
                 st.session_state["ingestion_report"] = reports
                 st.success(f"Indexed {len(all_chunks):,} passages from {len(reports)} PDF(s).")
+                if cloud_saved:
+                    st.success("FAISS index and chunk metadata saved to persistent Supabase Storage.")
+                else:
+                    st.info("Index is runtime-local. Configure Supabase to persist it across restarts.")
                 st.rerun()
             except Exception as exc:
                 st.error(f"Index build failed: {exc}")
@@ -325,34 +450,100 @@ with library_tab:
         st.info("No indexed content yet.")
 
 with eval_tab:
-    st.subheader("Retrieval evaluation")
-    st.write("Upload a labelled CSV with columns query and relevant_chunk_id.")
-    labels_file = st.file_uploader("Evaluation labels", type=["csv"], key="evaluation_csv")
-    k = st.number_input("K", min_value=1, max_value=20, value=5)
-    if st.button("Run Recall@K and MRR@K", disabled=(labels_file is None or not chunks)):
+    st.subheader("Evaluation & benchmarking")
+    st.write("Upload a manually annotated CSV with columns query, relevant_chunk_ids, expected_citations. Separate multiple values with semicolons. Citation format: filename.pdf|page 12.")
+    labels_file = st.file_uploader("Evaluation ground truth CSV", type=["csv"], key="evaluation_csv")
+    k = st.number_input("K for retrieval metrics", min_value=1, max_value=20, value=5)
+    if labels_file is not None:
         try:
             labels = pd.read_csv(labels_file)
-            if not {"query", "relevant_chunk_id"}.issubset(labels.columns):
-                st.error("CSV must contain query and relevant_chunk_id columns.")
+            required = {"query", "relevant_chunk_ids", "expected_citations"}
+            if not required.issubset(labels.columns):
+                st.error("CSV requires: query, relevant_chunk_ids, expected_citations")
+                labels = None
             else:
-                truth = {}
-                for row in labels.itertuples(index=False):
-                    truth.setdefault(str(row.query), set()).add(str(row.relevant_chunk_id))
-                recalls, reciprocal_ranks = [], []
-                progress = st.progress(0, text="Evaluating queries...")
-                for i, (query, relevant) in enumerate(truth.items(), 1):
-                    found = [x["chunk_id"] for x in retrieve(query, chunks, int(k), use_reranker)]
-                    recalls.append(len(set(found) & relevant) / max(len(relevant), 1))
-                    rank = next((n for n, item in enumerate(found, 1) if item in relevant), None)
-                    reciprocal_ranks.append(1 / rank if rank else 0.0)
-                    progress.progress(i / len(truth))
-                x, y, z = st.columns(3)
-                x.metric("Queries", len(truth))
-                y.metric(f"Recall@{int(k)}", f"{np.mean(recalls):.3f}")
-                z.metric(f"MRR@{int(k)}", f"{np.mean(reciprocal_ranks):.3f}")
-                st.caption("These metrics evaluate retrieval ranking, not answer factuality or citation faithfulness.")
+                st.caption(f"{len(labels)} manually labelled queries loaded.")
+                st.dataframe(labels.head(10), use_container_width=True, hide_index=True)
         except Exception as exc:
-            st.error(f"Evaluation failed: {exc}")
+            st.error(f"Could not read labels: {exc}")
+            labels = None
+    else:
+        labels = None
+
+    if st.button("Benchmark baseline vs fine-tuned retrieval", type="primary", disabled=(labels is None or not chunks)):
+        try:
+            baseline = load_embedder("baseline")
+            model_runs = [("Pretrained MiniLM", baseline)]
+            try:
+                model_runs.append(("Fine-tuned MiniLM", load_embedder("fine-tuned")))
+            except Exception as model_error:
+                st.warning(f"Fine-tuned model unavailable: {model_error}")
+            rows = []
+            progress = st.progress(0, text="Benchmarking models...")
+            total = max(1, len(model_runs) * len(labels))
+            done = 0
+            for model_name, model in model_runs:
+                recalls, mrrs = [], []
+                for row in labels.itertuples(index=False):
+                    relevant = parse_relevant(row.relevant_chunk_ids)
+                    found = retrieve_with_model(str(row.query), chunks, int(k), model)
+                    ids = [x["chunk_id"] for x in found]
+                    recall, mrr = retrieval_scores(ids, relevant)
+                    recalls.append(recall); mrrs.append(mrr)
+                    rows.append({"model": model_name, "query": str(row.query),
+                                 f"recall_at_{int(k)}": recall,
+                                 f"mrr_at_{int(k)}": mrr, "retrieved_ids": ";".join(ids)})
+                    done += 1
+                    progress.progress(done/total)
+                st.markdown(f"**{model_name}**")
+                col1, col2 = st.columns(2)
+                col1.metric(f"Recall@{int(k)}", f"{np.mean(recalls):.3f}")
+                col2.metric(f"MRR@{int(k)}", f"{np.mean(mrrs):.3f}")
+            result_df = pd.DataFrame(rows)
+            st.dataframe(result_df, use_container_width=True, hide_index=True)
+            st.download_button("Download retrieval benchmark", result_df.to_csv(index=False).encode("utf-8"),
+                               "techdocs_retrieval_benchmark.csv", "text/csv")
+        except Exception as exc:
+            st.error(f"Benchmark failed: {exc}")
+
+    if st.button("Evaluate generated citations (uses Groq)", disabled=(labels is None or not chunks or not groq_key)):
+        try:
+            results = []
+            progress = st.progress(0, text="Generating and evaluating cited answers...")
+            for i, row in enumerate(labels.itertuples(index=False), 1):
+                question = str(row.query)
+                expected = citation_gold(row.expected_citations)
+                evidence = retrieve(question, chunks, int(k), use_reranker)
+                answer = answer_question(question, evidence, groq_key, groq_model) if evidence else ""
+                actual = citation_predictions(answer)
+                correct = actual & expected
+                precision = len(correct)/len(actual) if actual else 0.0
+                recall = len(correct)/len(expected) if expected else 0.0
+                f1 = 2*precision*recall/(precision+recall) if precision+recall else 0.0
+                results.append({"query": question,
+                    "expected_citations": ";".join(f"{s}|page {p}" for s,p in sorted(expected)),
+                    "generated_citations": ";".join(f"{s}|page {p}" for s,p in sorted(actual)),
+                    "citation_precision": precision, "citation_recall": recall,
+                    "citation_f1": f1, "answer": answer})
+                progress.progress(i/len(labels))
+            result_df = pd.DataFrame(results)
+            a,b,c = st.columns(3)
+            a.metric("Citation precision", f"{result_df.citation_precision.mean():.3f}")
+            b.metric("Citation recall / coverage", f"{result_df.citation_recall.mean():.3f}")
+            c.metric("Citation F1", f"{result_df.citation_f1.mean():.3f}")
+            st.caption("These scores compare filename/page citations against manually annotated gold citations. They do not prove semantic support; manually audit a sample.")
+            st.dataframe(result_df.drop(columns=["answer"]), use_container_width=True, hide_index=True)
+            st.download_button("Download citation evaluation", result_df.to_csv(index=False).encode("utf-8"),
+                               "techdocs_citation_evaluation.csv", "text/csv")
+            with st.expander("Inspect generated answers"):
+                for item in results:
+                    st.markdown(f"**{item['query']}**")
+                    st.write(item["answer"] or "No evidence retrieved.")
+        except Exception as exc:
+            st.error(f"Citation evaluation failed: {exc}")
+
+    st.info("Use held-out engineering questions and manually verified gold labels. Do not report metrics from illustrative starter triplets as benchmark results.")
 
 st.divider()
 st.caption("TechDocs AI · PyMuPDF → Sentence Transformers → FAISS + BM25 → RRF → Cross-encoder → Groq")
+st.caption("Optional persistent storage requires SUPABASE_URL, SUPABASE_KEY, and SUPABASE_BUCKET secrets.")
