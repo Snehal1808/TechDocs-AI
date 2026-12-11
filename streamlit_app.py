@@ -134,11 +134,11 @@ def read_chunks():
         return []
 
 
-def retrieve(question, chunks, top_k, rerank=True):
+def retrieve(question, chunks, top_k, rerank=True, model_choice="auto"):
     if not chunks or not INDEX_FILE.exists():
         return []
     index = faiss.read_index(str(INDEX_FILE))
-    query_vector = load_embedder().encode(
+    query_vector = load_embedder(model_choice).encode(
         [question], convert_to_numpy=True, normalize_embeddings=True
     ).astype("float32")
     candidate_k = min(max(top_k * 4, top_k), len(chunks))
@@ -411,7 +411,7 @@ with ask_tab:
     if st.button("Retrieve evidence and generate answer", type="primary", disabled=(not question.strip() or not chunks)):
         try:
             with st.spinner("Searching technical passages..."):
-                evidence = retrieve(question.strip(), chunks, top_k, use_reranker)
+                evidence = retrieve(question.strip(), chunks, top_k, use_reranker, model_choice)
             st.session_state["last_evidence"] = evidence
             st.session_state.pop("last_answer", None)
             if evidence and groq_key:
@@ -513,7 +513,7 @@ with eval_tab:
             for i, row in enumerate(labels.itertuples(index=False), 1):
                 question = str(row.query)
                 expected = citation_gold(row.expected_citations)
-                evidence = retrieve(question, chunks, int(k), use_reranker)
+                evidence = retrieve(question, chunks, int(k), use_reranker, model_choice)
                 answer = answer_question(question, evidence, groq_key, groq_model) if evidence else ""
                 actual = citation_predictions(answer)
                 correct = actual & expected
