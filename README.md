@@ -5,7 +5,7 @@ TechDocs AI is a Streamlit-based document intelligence prototype that lets users
 
 Rather than asking an LLM to answer from general knowledge alone, the application retrieves relevant text from the user's uploaded documents and supplies that evidence to the language model. Answers include document and page references so users can return to the original source.
 
-**Live demo:** https://techdocs1.streamlit.app/  
+**Live demo:** https://techdocs-ai.streamlit.app/  
 **Repository:** https://github.com/Snehal1808/TechDocs-AI
 
 > **Safety note:** This is a document-assistance prototype, not a certified engineering or aircraft-maintenance decision system. Always verify safety-critical procedures, limits, and instructions against the current approved source documentation.
