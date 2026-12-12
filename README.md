@@ -1,73 +1,286 @@
-# TechDocs AI — Retrieval-Augmented Technical Assistant
+# 📘 TechDocs AI
+### Retrieval-Augmented Technical Assistant for Engineering Documents
 
-A Streamlit-based RAG prototype for question answering over technical PDF documentation. The system combines dense semantic retrieval, BM25 lexical retrieval, Reciprocal Rank Fusion (RRF), cross-encoder reranking, and Groq answer generation with page-level source citations.
+TechDocs AI is a Streamlit-based document intelligence prototype that lets users upload technical PDF documents, ask questions in natural language, and inspect the passages used to generate an answer.
 
-## Architecture
+Rather than asking an LLM to answer from general knowledge alone, the application retrieves relevant text from the user's uploaded documents and supplies that evidence to the language model. Answers include document and page references so users can return to the original source.
 
-1. **Ingestion:** PyMuPDF extracts text page by page from selectable-text PDFs.
-2. **Chunking:** page-aware overlapping text chunks retain source filename and page number.
-3. **Embeddings:** Sentence Transformers encodes chunks and questions. The app supports a complete local fine-tuned model or a Hugging Face Hub model ID, with pretrained all-MiniLM-L6-v2 as the baseline.
-4. **Retrieval:** FAISS inner-product search (normalized embeddings) is combined with BM25 using RRF.
-5. **Reranking:** a CrossEncoder reranks the fused candidate passages.
-6. **Generation:** Groq generates a grounded response with source/page citations.
-7. **Evaluation:** manually labelled retrieval and citation evaluation, including baseline-versus-fine-tuned Recall@K and MRR@K.
-8. **Persistence:** optional Supabase Storage saves the active FAISS index, chunk metadata, and embedding-model metadata so Community Cloud can restore them after a runtime restart.
+**Live demo:** https://techdocs1.streamlit.app/  
+**Repository:** https://github.com/Snehal1808/TechDocs-AI
 
-## Run locally
+> **Safety note:** This is a document-assistance prototype, not a certified engineering or aircraft-maintenance decision system. Always verify safety-critical procedures, limits, and instructions against the current approved source documentation.
 
-```bash
+---
+
+## ✨ Features
+
+- **PDF ingestion:** Extracts selectable text from one or more PDF manuals, guides, reports, and notes using PyMuPDF.
+- **Page-aware chunking:** Splits extracted text into overlapping passages while retaining the source filename, page number, and chunk ID.
+- **Semantic retrieval:** Encodes passages and questions with Sentence Transformers and searches their vectors using FAISS.
+- **Hybrid retrieval:** Combines semantic search with BM25 keyword search using Reciprocal Rank Fusion (RRF).
+- **Optional reranking:** Uses a CrossEncoder to rerank candidate passages for a given question.
+- **Grounded answer generation:** Uses a Groq-hosted Llama model to generate responses from retrieved excerpts.
+- **Source references:** Prompts the answer model to cite factual claims in [filename, page N] format and to state when the supplied evidence is insufficient.
+- **Knowledge base explorer:** Browse indexed passages by document and export them as JSONL.
+- **Retrieval evaluation:** Compare pretrained and fine-tuned embedding models using Recall@K and MRR with manually labelled queries.
+- **Citation evaluation:** Compare generated filename/page references against manually labelled expected citations.
+- **Optional cloud persistence:** Store the FAISS index, chunk metadata, and embedding-model metadata in a private Supabase Storage bucket for restoration after Streamlit runtime restarts.
+
+## 🧠 How it works
+
+### Indexing a document
+
+1. A user uploads a selectable-text PDF.
+2. PyMuPDF extracts text page by page.
+3. The text is split into overlapping chunks, retaining source and page metadata.
+4. Sentence Transformers converts each chunk into a normalized vector.
+5. FAISS stores the vectors for similarity search.
+6. The chunks remain available for BM25 lexical retrieval and source display.
+7. If Supabase is configured, the app uploads the index and metadata to cloud storage.
+
+### Answering a question
+
+1. The user enters a question.
+2. The selected embedding model converts the question into a vector.
+3. FAISS retrieves semantically similar passages.
+4. BM25 retrieves keyword-relevant passages.
+5. RRF combines the two ranked result lists.
+6. The optional CrossEncoder reranks the candidate passages.
+7. The selected evidence is sent to Groq with instructions to answer only from the supplied excerpts.
+8. The response and retrieved passages are displayed, including source filenames and page numbers.
+
+### Architecture overview
+
+~~~text
+                 DOCUMENT INDEXING
+                 -----------------
+Technical PDFs
+     |
+     v
+PyMuPDF text extraction (page-aware)
+     |
+     v
+Overlapping text chunks + source metadata
+     |
+     v
+Sentence Transformers embeddings
+     |
+     v
+FAISS vector index  --------------------+
+     |                                  |
+     +---- Chunk metadata / BM25 -------+
+                                        |
+                                  Supabase Storage
+                                  (optional persistence)
+
+
+                  QUESTION ANSWERING
+                  ------------------
+User question
+     |
+     +----> Sentence Transformer ----> FAISS dense retrieval
+     |
+     +-------------------------------> BM25 lexical retrieval
+                                         |
+                                         v
+                              Reciprocal Rank Fusion
+                                         |
+                                         v
+                              CrossEncoder reranking
+                                  (optional)
+                                         |
+                                         v
+                              Retrieved evidence passages
+                                         |
+                                         v
+                                Groq-hosted Llama
+                                         |
+                                         v
+                         Answer + document/page citations
+~~~
+
+## 🧰 Technology stack
+
+| Component | Technology | Purpose |
+|---|---|---|
+| User interface | Streamlit | Web application and interactive workflow |
+| PDF parsing | PyMuPDF | Extract selectable PDF text page by page |
+| Data handling | Python, pandas, NumPy | Text processing, metadata, and evaluation |
+| Embedding model | Sentence Transformers | Encode passages and questions |
+| Fine-tuned model hosting | Hugging Face Hub | Host and load the custom embedding model |
+| Vector search | FAISS | Similarity search over normalized vectors |
+| Keyword search | rank-bm25 | Lexical retrieval |
+| Rank fusion | Reciprocal Rank Fusion | Combine dense and lexical rankings |
+| Reranking | CrossEncoder (cross-encoder/ms-marco-MiniLM-L-6-v2) | Re-score candidate question-passage pairs |
+| Answer generation | Groq API + Llama | Generate evidence-grounded responses |
+| Persistent storage | Supabase Storage | Store the active index and metadata across runtime restarts |
+
+## 🚀 Run locally
+
+### 1. Clone the repository
+
+~~~bash
+git clone https://github.com/Snehal1808/TechDocs-AI.git
+cd TechDocs-AI
+~~~
+
+### 2. Create and activate a virtual environment
+
+**Windows (PowerShell):**
+
+~~~powershell
+python -m venv .venv
+.venv\Scripts\Activate.ps1
+~~~
+
+**macOS / Linux:**
+
+~~~bash
+python -m venv .venv
+source .venv/bin/activate
+~~~
+
+### 3. Install dependencies
+
+~~~bash
 pip install -r requirements.txt
-streamlit run streamlit_app.py
-```
+~~~
 
-Set environment variables or Streamlit secrets:
+### 4. Configure secrets
 
-```toml
-GROQ_API_KEY = "your-groq-api-key"
+For local development, create .streamlit/secrets.toml (do not commit this file):
+
+~~~toml
+GROQ_API_KEY = "your_groq_api_key"
 GROQ_MODEL = "llama-3.3-70b-versatile"
-```
 
-## Fine-tuned model
+# Hugging Face model repository containing the Sentence Transformer artifact
+HF_MODEL_ID = "your-huggingface-username/your-model-repository"
 
-The repository's current model directory must contain the full Sentence Transformers artifact including model weights. If the model weights are not committed locally, upload the complete trained model directory to Hugging Face and set:
+# Only required if the Hugging Face model repository is private
+HF_TOKEN = "your_huggingface_read_token"
 
-```toml
-HF_MODEL_ID = "your-account/your-techdocs-embedder"
-# Only for a private Hub repository:
-HF_TOKEN = "hf_your_read_token"
-```
-
-Select **fine-tuned** in the sidebar and rebuild the knowledge base. The app records which embedding model was used to build the active index and warns if the sidebar selection changes. Document and query vectors must always use the same embedding model.
-
-## Persistent storage on Streamlit Community Cloud
-
-Community Cloud local storage is ephemeral. To retain the derived index and chunks, create a **private** Supabase Storage bucket and configure:
-
-```toml
-SUPABASE_URL = "https://YOUR_PROJECT.supabase.co"
-SUPABASE_KEY = "YOUR_SERVER_SIDE_STORAGE_KEY"
+# Optional: Supabase persistence
+SUPABASE_URL = "https://YOUR_PROJECT_REF.supabase.co"
+SUPABASE_KEY = "your_server_side_supabase_secret"
 SUPABASE_BUCKET = "techdocs-ai"
-```
+~~~
 
-After configuring these secrets, rebuild the knowledge base. The app uploads the FAISS index, chunk JSON, and model metadata, then attempts to restore them on a later cold start. The original PDFs are not stored by this feature. Use private storage for confidential manuals and never commit API keys.
+Alternatively, provide the values as environment variables. Never commit API keys, tokens, or service credentials.
 
-## Evaluation
+### 5. Start the application
 
-See [evaluation/README.md](evaluation/README.md) and [the CSV template](evaluation/retrieval_citation_labels_template.csv).
+~~~bash
+streamlit run streamlit_app.py
+~~~
 
-The labelled dataset should contain:
-- `query`: held-out question.
-- `relevant_chunk_ids`: semicolon-separated gold chunk IDs.
-- `expected_citations`: semicolon-separated gold filename/page values such as `manual.pdf|page 12`.
+Open the local URL printed by Streamlit (usually http://localhost:8501).
 
-The app reports Recall@K and MRR for pretrained and fine-tuned embedding models. It can also generate answers with Groq and compare extracted filename/page citations against manually annotated gold citations, reporting citation precision, recall/coverage, and F1. These citation-match scores do not replace human review of semantic support.
+## 🤗 Configure the fine-tuned embedding model
 
-Do not report metrics until the labels have been manually verified against the source documents. The starter training triplets are illustrative training examples, not a held-out benchmark.
+The sidebar provides three embedding choices:
 
-## Current limitations
+- **auto:** Prefer the complete local model artifact, then the configured Hugging Face model, otherwise use the pretrained baseline.
+- **fine-tuned:** Load the local fine-tuned artifact or the model specified by HF_MODEL_ID.
+- **baseline:** Use sentence-transformers/all-MiniLM-L6-v2.
 
-- Scanned/image-only PDFs require OCR, which is not included.
-- Complex tables and diagrams may not be extracted reliably.
-- Supabase persistence is optional and stores derived text chunks and indexes, not uploaded source PDFs.
-- Citation metrics are based on exact source/page matching and require manual audit.
-- This repository intentionally uses Streamlit directly; FastAPI is not included.
+For Hugging Face loading, upload the **contents** of the Sentence Transformer model directory to the root of the model repository. The root should contain files such as:
+
+~~~text
+config.json
+config_sentence_transformers.json
+model.safetensors
+modules.json
+sentence_bert_config.json
+tokenizer.json
+tokenizer_config.json
+1_Pooling/
+2_Normalize/
+~~~
+
+Do not upload only a parent directory that leaves these files nested one level down. The repository root must be directly loadable by SentenceTransformer(HF_MODEL_ID).
+
+After setting HF_MODEL_ID, select **fine-tuned** in the app and rebuild the knowledge base. The model used to build the index must also be used to embed questions at retrieval time. If you change the embedding model, rebuild the index.
+
+## ☁️ Configure Supabase persistence
+
+Streamlit Community Cloud's local filesystem is not durable across runtime restarts. Optional Supabase Storage persistence saves these derived artifacts:
+
+~~~text
+<bucket>/
+└── active/
+    ├── vectors.faiss
+    ├── chunks.json
+    └── embedding_model.json
+~~~
+
+1. Create a Supabase project.
+2. Create a **private** Storage bucket (the default bucket name in this project is techdocs-ai).
+3. Configure SUPABASE_URL, SUPABASE_KEY, and SUPABASE_BUCKET in Streamlit secrets.
+4. Rebuild the knowledge base in the app.
+5. Confirm the three objects appear under the bucket's active/ path.
+6. Restart the Streamlit app and confirm that the indexed passages are restored.
+
+The app stores the FAISS index, extracted text chunks, and model metadata. This feature does **not** upload or preserve the original PDF files. Keep confidential documentation in appropriately protected storage. A server-side Supabase secret key is privileged: never expose it in client-side code or source control.
+
+## 📊 Evaluation
+
+The **Evaluate** tab accepts a manually annotated CSV with these required columns:
+
+| Column | Description |
+|---|---|
+| query | Evaluation question |
+| relevant_chunk_ids | Relevant chunk IDs separated by semicolons |
+| expected_citations | Expected source/page citations separated by semicolons, e.g. manual.pdf|page 12 |
+
+A template is provided at [evaluation/retrieval_citation_labels_template.csv](evaluation/retrieval_citation_labels_template.csv). See [evaluation/README.md](evaluation/README.md) for the evaluation workflow.
+
+The app can report:
+
+- **Recall@K:** the fraction of labelled relevant chunks retrieved in the top K.
+- **MRR@K:** the reciprocal rank of the first relevant retrieved chunk, averaged over queries.
+- **Citation precision, recall/coverage, and F1:** filename/page matches between generated citations and manually labelled expected citations.
+
+The retrieval comparison evaluates pretrained versus fine-tuned embeddings with dense + BM25 retrieval and RRF. It is intended to isolate the embedding-model effect; it does not include the CrossEncoder reranker in that comparison. Citation string matching checks source/page references, not whether the cited passage semantically supports every claim. Review examples manually before reporting results.
+
+**Model-training caveat:** A successful fine-tuning run does not by itself demonstrate an improvement. Use a representative, held-out set of real engineering questions and manually verified relevance labels before claiming that the fine-tuned model outperforms the baseline.
+
+## 📁 Repository layout
+
+~~~text
+TechDocs-AI/
+├── streamlit_app.py
+├── requirements.txt
+├── README.md
+├── DEPLOYMENT_PERSISTENCE_AND_MODEL.md
+├── evaluation/
+│   ├── README.md
+│   └── retrieval_citation_labels_template.csv
+└── .github/
+    └── workflows/
+        └── python-syntax.yml
+~~~
+
+The runtime_index/ directory is generated at runtime and should not be committed. The fine-tuned model directory can be supplied locally or loaded from Hugging Face.
+
+## ⚠️ Current limitations
+
+- Scanned/image-only PDFs are not OCR-processed.
+- Complex tables, diagrams, and layout-heavy pages may not be reconstructed reliably from extracted text.
+- Retrieval quality depends on document quality, chunk settings, embedding quality, and evaluation coverage.
+- Generated answers can still be incomplete or incorrect; citations must be checked against the original document.
+- Supabase persistence is optional and does not store the original uploaded PDFs.
+- The fine-tuned model should not be described as better than the baseline until a valid held-out evaluation demonstrates that result.
+- This project is a prototype and must not be used as the sole basis for safety-critical engineering or maintenance decisions.
+
+## 🔭 Possible future improvements
+
+- Add OCR and improved table extraction for scanned and layout-heavy documents.
+- Add document-level access control and user-specific knowledge bases.
+- Expand the manually labelled evaluation dataset with real engineering questions.
+- Evaluate answer faithfulness and citation support with human review.
+- Add richer document previews and citation navigation.
+
+## 📄 License
+
+Add a license file before redistributing this project. Until then, no license is specified by this repository.
